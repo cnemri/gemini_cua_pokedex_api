@@ -1,0 +1,354 @@
+from typing import Literal, Optional, Union, Any, Callable, Dict
+from google import genai
+from google.genai import types
+import termcolor
+from google.genai.types import (
+    Part,
+    GenerateContentConfig,
+    Content,
+    Candidate,
+    FunctionResponse,
+    FinishReason,
+)
+import time
+from rich.console import Console
+from rich.table import Table
+
+from app.services.computers import EnvState, Computer
+from app.tools.extraction import save_scraped_pokemon_data
+from app.models.pokemon import Pokemon
+from app.core.config import settings
+
+MAX_RECENT_TURN_WITH_SCREENSHOTS = 3
+PREDEFINED_COMPUTER_USE_FUNCTIONS = [
+    "open_web_browser",
+    "click_at",
+    "hover_at",
+    "type_text_at",
+    "scroll_document",
+    "scroll_at",
+    "wait_5_seconds",
+    "go_back",
+    "go_forward",
+    "search",
+    "navigate",
+    "key_combination",
+    "drag_and_drop",
+]
+
+console = Console()
+
+# Built-in Computer Use tools will return "EnvState".
+# Custom provided functions will return "dict".
+FunctionResponseT = Union[EnvState, dict]
+
+class BrowserAgent:
+    def __init__(
+        self,
+        browser_computer: Computer,
+        query: str,
+        model_name: str = settings.GEMINI_MODEL_NAME,
+        verbose: bool = True,
+        output_callback: Optional[Callable[[Any], None]] = None,
+    ):
+        self._browser_computer = browser_computer
+        self._query = query
+        self._model_name = model_name
+        self._verbose = verbose
+        self._output_callback = output_callback
+        self.final_reasoning = None
+        self._client = genai.Client(
+            vertexai=settings.USE_VERTEXAI,
+            project=settings.VERTEXAI_PROJECT,
+            location=settings.VERTEXAI_LOCATION,
+            api_key=settings.GEMINI_API_KEY if not settings.USE_VERTEXAI else None
+        )
+        self._contents: list[Content] = [
+            Content(
+                role="user",
+                parts=[
+                    Part(text=self._query),
+                ],
+            )
+        ]
+
+        # Add your own custom functions here.
+        custom_functions = [
+            types.FunctionDeclaration.from_callable(
+                client=self._client, callable=save_scraped_pokemon_data
+            ),
+        ]
+
+        self._generate_content_config = GenerateContentConfig(
+            temperature=1,
+            top_p=0.95,
+            top_k=40,
+            max_output_tokens=8192,
+            tools=[
+                types.Tool(
+                    computer_use=types.ComputerUse(
+                        environment=types.Environment.ENVIRONMENT_BROWSER,
+                        excluded_predefined_functions=[],
+                    ),
+                ),
+                types.Tool(function_declarations=custom_functions),
+            ],
+        )
+
+    def handle_action(self, action: types.FunctionCall) -> FunctionResponseT:
+        """Handles the action and returns the environment state."""
+        if action.name == "open_web_browser":
+            return self._browser_computer.open_web_browser()
+        elif action.name == "click_at":
+            x = self.denormalize_x(action.args["x"])
+            y = self.denormalize_y(action.args["y"])
+            return self._browser_computer.click_at(x=x, y=y)
+        elif action.name == "hover_at":
+            x = self.denormalize_x(action.args["x"])
+            y = self.denormalize_y(action.args["y"])
+            return self._browser_computer.hover_at(x=x, y=y)
+        elif action.name == "type_text_at":
+            x = self.denormalize_x(action.args["x"])
+            y = self.denormalize_y(action.args["y"])
+            press_enter = action.args.get("press_enter", False)
+            clear_before_typing = action.args.get("clear_before_typing", True)
+            return self._browser_computer.type_text_at(
+                x=x,
+                y=y,
+                text=action.args["text"],
+                press_enter=press_enter,
+                clear_before_typing=clear_before_typing,
+            )
+        elif action.name == "scroll_document":
+            return self._browser_computer.scroll_document(action.args["direction"])
+        elif action.name == "scroll_at":
+            x = self.denormalize_x(action.args["x"])
+            y = self.denormalize_y(action.args["y"])
+            magnitude = action.args.get("magnitude", 800)
+            direction = action.args["direction"]
+
+            if direction in ("up", "down"):
+                magnitude = self.denormalize_y(magnitude)
+            elif direction in ("left", "right"):
+                magnitude = self.denormalize_x(magnitude)
+            else:
+                raise ValueError("Unknown direction: ", direction)
+            return self._browser_computer.scroll_at(
+                x=x, y=y, direction=direction, magnitude=magnitude
+            )
+        elif action.name == "wait_5_seconds":
+            return self._browser_computer.wait_5_seconds()
+        elif action.name == "go_back":
+            return self._browser_computer.go_back()
+        elif action.name == "go_forward":
+            return self._browser_computer.go_forward()
+        elif action.name == "search":
+            return self._browser_computer.search()
+        elif action.name == "navigate":
+            return self._browser_computer.navigate(action.args["url"])
+        elif action.name == "key_combination":
+            return self._browser_computer.key_combination(action.args["keys"].split("+"))
+        elif action.name == "drag_and_drop":
+            x = self.denormalize_x(action.args["x"])
+            y = self.denormalize_y(action.args["y"])
+            destination_x = self.denormalize_x(action.args["destination_x"])
+            destination_y = self.denormalize_y(action.args["destination_y"])
+            return self._browser_computer.drag_and_drop(
+                x=x,
+                y=y,
+                destination_x=destination_x,
+                destination_y=destination_y,
+            )
+        elif action.name == save_scraped_pokemon_data.__name__:
+            try:
+                pokemon_data = action.args["pokemon"]
+                # Pass raw data to the tool. The tool will handle validation/fixing using Gemini Flash.
+                result = save_scraped_pokemon_data(pokemon_data)
+                if self._output_callback:
+                    self._output_callback(result)
+                return {"status": "success", "message": f"Pokemon {result.name} extracted."}
+            except Exception as e:
+                return {"status": "error", "message": str(e)}
+        else:
+            raise ValueError(f"Unsupported function: {action.name}")
+
+    def get_model_response(self, max_retries=5, base_delay_s=1) -> types.GenerateContentResponse:
+        for attempt in range(max_retries):
+            try:
+                response = self._client.models.generate_content(
+                    model=self._model_name,
+                    contents=self._contents,
+                    config=self._generate_content_config,
+                )
+                return response
+            except Exception as e:
+                print(e)
+                if attempt < max_retries - 1:
+                    delay = base_delay_s * (2**attempt)
+                    message = (
+                        f"Generating content failed on attempt {attempt + 1}. "
+                        f"Retrying in {delay} seconds...\n"
+                    )
+                    termcolor.cprint(message, color="yellow")
+                    time.sleep(delay)
+                else:
+                    termcolor.cprint(f"Generating content failed after {max_retries} attempts.\n", color="red")
+                    raise
+
+    def get_text(self, candidate: Candidate) -> Optional[str]:
+        """Extracts the text from the candidate."""
+        if not candidate.content or not candidate.content.parts:
+            return None
+        text = []
+        for part in candidate.content.parts:
+            if part.text:
+                text.append(part.text)
+        return " ".join(text) or None
+
+    def extract_function_calls(self, candidate: Candidate) -> list[types.FunctionCall]:
+        """Extracts the function call from the candidate."""
+        if not candidate.content or not candidate.content.parts:
+            return []
+        ret = []
+        for part in candidate.content.parts:
+            if part.function_call:
+                ret.append(part.function_call)
+        return ret
+
+    def run_one_iteration(self) -> Literal["COMPLETE", "CONTINUE"]:
+        if self._verbose:
+            with console.status("Generating response from Gemini Computer Use...", spinner_style=None):
+                try:
+                    response = self.get_model_response()
+                except Exception:
+                    return "COMPLETE"
+        else:
+            try:
+                response = self.get_model_response()
+            except Exception:
+                return "COMPLETE"
+
+        if not response.candidates:
+            print("Response has no candidates!")
+            raise ValueError("Empty response")
+
+        candidate = response.candidates[0]
+        if candidate.content:
+            self._contents.append(candidate.content)
+
+        reasoning = self.get_text(candidate)
+        function_calls = self.extract_function_calls(candidate)
+
+        if not function_calls and not reasoning and candidate.finish_reason == FinishReason.MALFORMED_FUNCTION_CALL:
+            return "CONTINUE"
+
+        if not function_calls:
+            print(f"Agent Loop Complete: {reasoning}")
+            self.final_reasoning = reasoning
+            return "COMPLETE"
+
+        # Visual feedback
+        function_call_strs = []
+        for function_call in function_calls:
+            function_call_str = f"Name: {function_call.name}"
+            if function_call.args:
+                function_call_str += "\nArgs:"
+                for key, value in function_call.args.items():
+                    function_call_str += f"\n  {key}: {value}"
+            function_call_strs.append(function_call_str)
+
+        table = Table(expand=True)
+        table.add_column("Gemini Computer Use Reasoning", header_style="magenta", ratio=1)
+        table.add_column("Function Call(s)", header_style="cyan", ratio=1)
+        table.add_row(reasoning, "\n".join(function_call_strs))
+        if self._verbose:
+            console.print(table)
+            print()
+
+        function_responses = []
+        for function_call in function_calls:
+            extra_fr_fields = {}
+            if function_call.args and (safety := function_call.args.get("safety_decision")):
+                decision = self._get_safety_confirmation(safety)
+                if decision == "TERMINATE":
+                    print("Terminating agent loop")
+                    return "COMPLETE"
+                extra_fr_fields["safety_acknowledgement"] = "true"
+            
+            if self._verbose:
+                with console.status("Sending command to Computer...", spinner_style=None):
+                    fc_result = self.handle_action(function_call)
+            else:
+                fc_result = self.handle_action(function_call)
+            
+            if isinstance(fc_result, EnvState):
+                function_responses.append(
+                    FunctionResponse(
+                        name=function_call.name,
+                        response={"url": fc_result.url, **extra_fr_fields},
+                        parts=[
+                            types.FunctionResponsePart(
+                                inline_data=types.FunctionResponseBlob(
+                                    mime_type="image/png", data=fc_result.screenshot
+                                )
+                            )
+                        ],
+                    )
+                )
+            elif isinstance(fc_result, dict):
+                function_responses.append(
+                    FunctionResponse(name=function_call.name, response=fc_result)
+                )
+
+        self._contents.append(
+            Content(
+                role="user",
+                parts=[Part(function_response=fr) for fr in function_responses],
+            )
+        )
+
+        # Clean up old screenshots
+        turn_with_screenshots_found = 0
+        for content in reversed(self._contents):
+            if content.role == "user" and content.parts:
+                has_screenshot = False
+                for part in content.parts:
+                    if (
+                        part.function_response
+                        and part.function_response.parts
+                        and part.function_response.name in PREDEFINED_COMPUTER_USE_FUNCTIONS
+                    ):
+                        has_screenshot = True
+                        break
+
+                if has_screenshot:
+                    turn_with_screenshots_found += 1
+                    if turn_with_screenshots_found > MAX_RECENT_TURN_WITH_SCREENSHOTS:
+                        for part in content.parts:
+                            if (
+                                part.function_response
+                                and part.function_response.parts
+                                and part.function_response.name in PREDEFINED_COMPUTER_USE_FUNCTIONS
+                            ):
+                                part.function_response.parts = None
+
+        return "CONTINUE"
+
+    def _get_safety_confirmation(self, safety: dict[str, Any]) -> Literal["CONTINUE", "TERMINATE"]:
+        if safety["decision"] != "require_confirmation":
+            raise ValueError(f"Unknown safety decision: {safety['decision']}")
+        termcolor.cprint("Safety service requires explicit confirmation!", color="yellow", attrs=["bold"])
+        print(safety["explanation"])
+        print("AUTOMATED ACTION: Proceeding with safety confirmation.")
+        return "CONTINUE"
+
+    def agent_loop(self):
+        status = "CONTINUE"
+        while status == "CONTINUE":
+            status = self.run_one_iteration()
+
+    def denormalize_x(self, x: int) -> int:
+        return int(x / 1000 * self._browser_computer.screen_size()[0])
+
+    def denormalize_y(self, y: int) -> int:
+        return int(y / 1000 * self._browser_computer.screen_size()[1])

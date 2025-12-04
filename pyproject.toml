@@ -1,0 +1,19 @@
+[project]
+name = "cua-bbva"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "termcolor==3.1.0",
+    "pydantic==2.12.0",
+    "google-genai>=1.40.0",
+    "playwright==1.56.0",
+    "browserbase==1.4.0",
+    "rich",
+    "pytest",
+    "python-dotenv>=1.2.1",
+    "fastapi>=0.123.5",
+    "uvicorn>=0.38.0",
+    "pydantic-settings>=2.12.0",
+]
